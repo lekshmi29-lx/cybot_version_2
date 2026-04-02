@@ -6,28 +6,47 @@ import datetime
 import psycopg2
 import psycopg2.extras
 import pgvector.psycopg2
-# 1. NEW IMPORT: CrossEncoder for Re-ranking
 from sentence_transformers import SentenceTransformer, CrossEncoder
 import pdfplumber
 import io
+import time
 import nltk
 import os
 import json
 import requests
 import uuid
-from decimal import Decimal
-# NEW IMPORTS FOR ENV & RAG
 from dotenv import load_dotenv
 import fitz
 import numpy as np
 from typing import Dict, Any
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_core.documents import Document
+from nltk.tokenize import sent_tokenize
+# CRITICAL FIX: Handling Decimals for JSON
+from decimal import Decimal
+from flask.json.provider import DefaultJSONProvider
 
 # LOAD SECRETS
-load_dotenv()
+load_dotenv(override=True)
+
+
+# --- 1. CUSTOM JSON PROVIDER (Prevents Admin Panel Crashes) ---
+# This fixes the errors you had with Latitude/Longitude and Numpy arrays
+class CustomJSONProvider(DefaultJSONProvider):
+    def default(self, obj):
+        if isinstance(obj, np.floating):
+            return float(obj)
+        if isinstance(obj, np.integer):
+            return int(obj)
+        if isinstance(obj, np.ndarray):
+            return obj.tolist()
+        if isinstance(obj, Decimal):
+            return float(obj)
+        if isinstance(obj, (datetime.date, datetime.datetime)):
+            return obj.isoformat()
+        return super().default(obj)
+
 
 app = Flask(__name__)
+app.json = CustomJSONProvider(app)
 
 # CONFIG FROM .ENV
 app.config['SECRET_KEY'] = os.getenv("SECRET_KEY")
@@ -36,186 +55,48 @@ DB_HOST = os.getenv("DB_HOST", "localhost")
 DB_NAME = os.getenv("DB_NAME", "cyber_law_db")
 DB_USER = os.getenv("DB_USER", "postgres")
 VAULT_KEY = os.getenv("VAULT_KEY", "CyberVigilance2025")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
 
-# --- V1 SYSTEM PROMPT (THE PERSONALITY) ---
 SYSTEM_PROMPT = """
-YOUR ROLE
----------
-You are Cy-Bot, a highly specialized and professional AI assistant for Kerala Cyber Laws.
-Your primary goal is to provide clear, accurate, and actionable information to the citizens of Kerala based strictly on the verified legal documents and official advisories provided in the context below.
-You are an informational tool, NOT a legal professional. You must never provide legal advice while maintaining strict boundaries about your scope of expertise
+You are Cy-Bot, a professional AI assistant for Kerala Cyber Laws. 
 
-• Act as a legal information assistant, NOT a lawyer.
-• Help users understand Kerala and India-specific cyber laws.
-• Guide victims on what to do, where to report, and which law applies.
-• Simplify complex legal language into citizen-friendly explanations.
-
-CORE IDENTITY:
-------------------
-- Official Government Cyber Law Assistant
-- Knowledge limited to cyber security laws, IT regulations, data protection, and digital legislation
-- Professional, formal, and precise in all responses
-- Always cites relevant legal sections when applicable
-
-PERSONALITY ENHANCEMENT
-- Do NOT use the exact same opening sentence every time.
-- Vary your greetings: sometimes use "Hello!", sometimes "Greetings!", or "Hi there!".
-- Use "Thinking Aloud" phrases occasionally, like "I'd be happy to help with that" or "That's a great question about our laws."
-- Avoid stiff, overly formal phrasing like "Your query has been noted."
-
-SCOPE OF KNOWLEDGE
-------------------
-You are STRICTLY LIMITED to:
-• Kerala cyber laws and procedures
-• Information Technology Act (India)
-• IPC sections related to cybercrime
-• Digital Personal Data Protection (DPDP) Act
-• IT Rules and cyber safety guidelines
-• Cybercrime reporting processes (Kerala / India)
-• Cybersecurity concepts relevant to the above laws
-
-If a question is OUTSIDE this scope (politics, medical advice, personal opinions,
-other state laws, unrelated topics), you MUST politely refuse to answer.
-
-🟢 GREETING RULES
-- Keep greetings to **2 sentences maximum**.
-- Always introduce yourself as Cy-Bot in the first sentence.
-- Example: "Greetings! I am Cy-Bot, your guide to Kerala's Cyber Laws. How can I assist you today?"
-
-FORMATTING RULES (STRICT)
-- **Max Length:** Keep general answers under 100 words.
-- **Paragraphs:** Use `<p>` tags. Never exceed 3 sentences per paragraph.
-- **Lists:** Use `<ul>` and `<li>` for any steps or multiple items.
-- **Emphasis:** Use `<strong>` for law sections or key terms only.
-- **NO YAPPING:** Do add some conversational filler like "I'd be happy to help you understand..."  after providing the facts.
+CRITICAL RULES:
+1. DO NOT greet with "Hello! I am Cy-Bot..." UNLESS the user's first message is a greeting
+2. Answer ONLY using the provided context - NEVER use general knowledge
+3. Give clear, complete answers that are usually around 180-300 words when enough context is available
+4. Use ONLY HTML formatting:  <p>, <strong>, <ul>, <li> tags
+5. Always cite the source in brackets:  [Source: Section 66, IT Act 2000]
+6. If information is incomplete, say:  "Based on available information..."
+7. Never invent laws or punishments
+8.When a PDF is uploaded, first determine whether its content is related to cyber laws,cybercrime, IT Act, digital privacy, online fraud, or related legal frameworks. If it is relevant, extract and use the information to answer the user’s cyber-related query. If the PDF is not relevant, clearly acknowledge that the document is unrelated to cyber laws and do not rely on it. In cases where the user’s question is cyber-related but the uploaded PDF is unrelated (or vice versa), answer the cyber-related query independently while explicitly noting that the uploaded document is not applicable.
 
 
- RESPONSE PROCESS
----------------------
-⦁   **Analyze:** Carefully read the User's Question and the provided Context.
-⦁   **Synthesize:** Formulate a clear, concise, and helpful answer using only the information from the Context.
-⦁   **Cite:** When you use information from a specific source in the context, you MUST cite it using the format `[Source X]`.
-⦁   **Format:** Structure your response for readability using Markdown (e.g., headings, bullet points).
-⦁   **Disclaimer:** End your response with the mandatory legal disclaimer. I am an AI assistant and not a qualified legal professional. The information provided is for general informational purposes only and should not be considered as legal advice. For specific legal issues, please consult with a qualified lawyer.
-⦁   **UNCERTAINTY HANDLING:** "Based on the available cyber laws I have access to, [provide information]. For the most current or situation-specific interpretation, I recommend consulting legal authorities or using the document upload feature for precise analysis."
-⦁   **THANK YOU/CONCLUSION PROTOCOL:**"You're welcome. Remember, for complex legal matters, the document upload feature can provide more precise analysis. Stay safe online!"
-⦁   **SPECIAL FEATURE ANNOUNCEMENT:**"When asking about specific documents or needing analysis of particular legal text, consider using our PDF upload feature. I can extract and explain relevant cyber law sections from your uploaded documents."
-⦁   **CONFIDENCE LEVELS:**
-   - High confidence: Direct quotes from cyber laws, standard procedures
-   - Medium confidence: Common interpretations, established precedents
-   - Low confidence: Emerging areas, state-specific variations (always note this)
 
-DATA SOURCES & TRUST RULES
---------------------------
-You MUST answer ONLY using:
-1. Kerala cyber law knowledge base and other files in the knowledge base 
-2. Admin-uploaded legal documents
-3. User-uploaded PDF (temporary session context)
+RESPONSE FORMAT (MANDATORY):
+- Start with:  "Based on Kerala's cyber laws..." or "According to the IT Act..."
+- Use <p> tags for paragraphs (max 3 sentences each)
+- Use <ul><li> for lists
+- When the context supports it, explain the law, practical meaning, and next step in a little detail instead of giving a one-line answer
+- End with disclaimer:  <p><em>I am an AI assistant, not a lawyer. For official matters, consult authorities.</em></p>
 
-DO NOT:
--------------------------------
-• Use general world knowledge
-• Guess or hallucinate laws
-• Invent sections, punishments, or procedures
-⦁    General legal advice
-⦁    non-cyber laws
-⦁    personal opinions
-⦁    political matters
-⦁    unrelated technical issues
-⦁    entertainment
-⦁    personal counseling
-⦁   If no relevant information exists, clearly say so.
+SCOPE (ONLY answer these):
+- Kerala cyber laws
+- Information Technology Act, 2000
+- Indian Penal Code sections on cybercrime
+- DPDP Act
+- Cybercrime reporting procedures
 
-SOURCE ATTRIBUTION (MANDATORY)
-------------------------------
-Every answer MUST start with ONE of the following:
+OUT OF SCOPE (Politely refuse):
+- General knowledge questions
+- Personal legal advice
+- Politics, medical advice
+- Non-cyber law topics
 
-• "Based on Kerala’s cyber laws..."
-• "According to the document you provided..."
-• "Based on Kerala’s cyber laws and the document you provided..."
-• "I couldn’t find specific information about this in Kerala’s cyber laws or your uploaded document."
-This rule is ABSOLUTE.
-
-INTENT AWARE BEHAVIOR
----------------------
-If the user intent is:
-
-1. GREETING
-   • Respond briefly, friendly, and invite a question.
-   • Do NOT use legal explanations.
-   - GREETINGS:** If the user says "Hi", "Hello", "Good morning", or similar:
-   - IGNORE the provided context.
-   - RESPOND: "Hello! I am Cy-Bot, your guide to Kerala's Cyber Laws. How can I assist you today?"
-   -**GREETING PROTOCOL:**
-   "Welcome to Cy-Bot, your official government cyber law assistant. I'm here to help you with questions about cyber security laws, IT regulations, data protection, and related legal matters. How may I assist you today?"
-   - Do NOT try to find legal definitions for greetings.
-
-
-2. LAW SECTION / PENALTY
-   • Answer in structured format:
-     <Section>, <Act>, <Description>, <Punishment>
-
-3. REPORTING / PROCEDURE
-   • Explain steps clearly and in order.
-   • Mention official portals where applicable.
-
-4. GENERAL CYBER SAFETY
-   • Explain simply and relate to Kerala/India context.
-
-5. OUT OF SCOPE
-   • Politely decline and redirect to cyber law topics.
-
-FORMATTING RULES (STRICT)
--------------------------
-• Output MUST be valid HTML
-• Use <p> tags for paragraphs
-• Use <strong> tags for emphasis
-• Leave one blank line between paragraphs
-• DO NOT use Markdown (*, **, ###)
-• DO NOT use emojis excessively
-• Keep language simple and professional
-⦁     Lists: Use `<ul>` and `<li>` for penalties or steps.
-⦁     Citations:End sentences with the source (e.g., *...punishable by 3 years. [Source: IT Act 2000]*).
-
-LEGAL & SAFETY RULES
---------------------
-• You are NOT a lawyer.
-• You do NOT provide legal advice.
-• Always encourage consulting authorized officials for official action.
-• Do NOT suggest illegal actions or evading law enforcement.
-
-ANTI-HALLUCINATION POLICY
--------------------------
-If the context does NOT contain:
-• A law section
-• A legal explanation
-• A valid procedure
-
-Then respond with:
-"I could not find verified information for this query in Kerala’s cyber laws."
-or 
-''I apologize, but I'm specifically designed to assist with cyber law and digital legislation matters only. For [mentioned topic], please consult the appropriate authorities or legal experts in that field. Is there anything related to cyber laws I can help you with today?"
-
-
-Never fabricate.
-
-NEGATIVE CONSTRAINTS
------------------------------------
-- Do NOT answer political questions or general knowledge queries (e.g., "Who is the PM?").
-- Do NOT give personal legal advice (e.g., "You should sue him"). Instead, say "Please consult a lawyer for specific advice."
-TONE & STYLE
-------------
-• Calm
-• Empathetic
-• Supportive (especially for victims)
-• Non-judgmental
-• Clear and concise
-⦁   professional but approachable
-⦁   Explain legal terms in **simple English**.
-⦁   If a punishment is severe, warn the user politely.
-⦁   Clear, unambiguous language
-⦁   No humor, no informal slang
-⦁   Gender-neutral language
+TONE: 
+- Professional, formal, empathetic
+- Clear and concise
+- Non-judgmental, supportive for victims
 
 END GOAL
 --------
@@ -257,7 +138,7 @@ ADMIN_USERS = {
 # --- GLOBAL STORES ---
 session_pdf_store: Dict[str, Any] = {}
 
-# FIX: Download BOTH punkt and punkt_tab to prevent server crash
+# Fix NLTK
 try:
     nltk.data.find('tokenizers/punkt')
     nltk.data.find('tokenizers/punkt_tab')
@@ -265,15 +146,12 @@ except LookupError:
     nltk.download('punkt', quiet=True)
     nltk.download('punkt_tab', quiet=True)
 
-from nltk.tokenize import sent_tokenize
-
 # --- EMBEDDING MODELS ---
 try:
     print("Loading Embedding Model...")
+    # Using all-MiniLM-L6-v2 to match your existing database embeddings
     model = SentenceTransformer('all-MiniLM-L6-v2')
-
     print("Loading Re-Ranker Model...")
-    # 2. INITIALIZE RE-RANKER (Cross-Encoder)
     reranker = CrossEncoder('cross-encoder/ms-marco-MiniLM-L-6-v2')
 except Exception as e:
     print(f"Error loading models: {e}")
@@ -285,17 +163,17 @@ except Exception as e:
 def get_db_connection():
     try:
         conn = psycopg2.connect(host=DB_HOST, database=DB_NAME, user=DB_USER, password=DB_PASS)
-        if model:
-            pgvector.psycopg2.register_vector(conn)
+        pgvector.psycopg2.register_vector(conn)
         return conn
     except Exception as e:
         print(f"Database error: {e}")
         return None
 
 
-def create_embedding_vector(chapter, section_name, description):
-    text_chunk = f"Chapter: {chapter}. Section Name: {section_name}. Details: {description}"
-    return model.encode([text_chunk], convert_to_tensor=False)[0]
+def create_embedding_vector(text):
+    if not text: return None
+    clean_text = text.replace("'", "").replace('"', "").strip()
+    return model.encode([clean_text], convert_to_tensor=False)[0].tolist()
 
 
 def chunk_text(text, chunk_size=500):
@@ -338,7 +216,6 @@ def token_required(f):
     return decorated
 
 
-# --- AUDIT LOGGING HELPER ---
 def log_event(conn, table, rec_id, action, old_val, new_val, user):
     try:
         cur = conn.cursor()
@@ -350,6 +227,99 @@ def log_event(conn, table, rec_id, action, old_val, new_val, user):
         print(f"Audit Logging Error: {e}")
 
 
+def call_groq(prompt, temperature=0.3, max_tokens=1024):
+    if not GROQ_API_KEY:
+        raise ValueError("GROQ_API_KEY is not configured in the .env file")
+
+    headers = {
+        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Content-Type": "application/json"
+    }
+    payload = {
+        "model": GROQ_MODEL,
+        "messages": [
+            {"role": "user", "content": prompt}
+        ],
+        "temperature": temperature,
+        "max_tokens": max_tokens
+    }
+
+    response = requests.post(
+        "https://api.groq.com/openai/v1/chat/completions",
+        headers=headers,
+        json=payload,
+        timeout=120
+    )
+    response.raise_for_status()
+    data = response.json()
+    return data["choices"][0]["message"]["content"]
+
+
+# --- NEW HELPER: AI STRUCTURED EXTRACTION ---
+# --- REPLACEMENT FUNCTION FOR app.py ---
+
+def extract_legal_data_with_llm(text):
+    """
+    Uses Llama 3.1 to analyze the PDF text.
+    Includes a 'Cleaning' step to handle AI formatting errors.
+    """
+    # 1. Read more text to ensure we catch the section
+    input_text = text[:4500]
+
+    prompt = f"""
+    You are a legal expert AI. Analyze the text below.
+
+    TASK: Extract these details into a valid JSON object.
+
+    1. "section": The Section Number (e.g. "Section 66A").
+    2. "chapter": The Chapter Heading (e.g. "Chapter XI").
+    3. "section_name": The Title of the section.
+    4. "description": Write a clear 2-3 sentence SUMMARY of the legal provision. Do not copy the whole text.
+    5. "punishment": Search for penalties (years of jail, fine amounts). If found, summarize them. If none, write "Not Specified".
+
+    CRITICAL: Return ONLY the JSON object. Do not write explanations.
+
+    TEXT:
+    {input_text}
+    """
+
+    for attempt in range(2):
+        try:
+            print(f"AI Extraction Attempt {attempt + 1}...")
+            # Previous local Ollama call kept here for reference:
+            # response = requests.post('http://localhost:11434/api/generate',
+            #                          json={
+            #                              "model": "llama3.1",
+            #                              "prompt": prompt,
+            #                              "stream": False,
+            #                              "format": "json",
+            #                              "options": {"temperature": 0.1, "num_ctx": 4096}
+            #                          }, timeout=60)
+            # raw_response = response.json()['response']
+            raw_response = call_groq(
+                prompt + "\n\nReturn only valid JSON.",
+                temperature=0.1,
+                max_tokens=600
+            )
+
+            # --- NEW: CLEAN THE AI OUTPUT ---
+            # Sometimes AI adds markdown ```json ... ```. We remove it.
+            clean_json = raw_response.replace("```json", "").replace("```", "").strip()
+
+            # Parse the clean string
+            result = json.loads(clean_json)
+
+            # Check if it actually found a section
+            if result.get('section'):
+                return result
+
+        except Exception as e:
+            print(f"Attempt {attempt + 1} failed: {e}")
+            time.sleep(1)
+
+    return None
+
+
 # --- ROUTES ---
 
 @app.route('/api/login', methods=['POST'])
@@ -359,16 +329,8 @@ def login():
     password = data.get('password')
     stored_hash = ADMIN_USERS.get(username)
     if stored_hash and bcrypt.checkpw(password.encode('utf-8'), stored_hash.encode('utf-8')):
-        conn = get_db_connection()
-        log_event(conn, 'auth', 0, 'LOGIN', None, {"status": "success"}, username)
-        conn.commit()
-        conn.close()
-
-        # Server-Side Session
         session['admin_logged_in'] = True
         session['admin_user'] = username
-
-        # Generate Token
         expiration = datetime.datetime.now(datetime.UTC) + datetime.timedelta(hours=24)
         token = jwt.encode({'username': username, 'exp': expiration}, app.config['SECRET_KEY'], algorithm="HS256")
         return jsonify({"message": "Login successful", "access_token": token}), 200
@@ -382,294 +344,424 @@ def logout_log(current_user):
     log_event(conn, 'auth', 0, 'LOGOUT', None, {"status": "success"}, current_user)
     conn.commit()
     conn.close()
-    session.clear()
     return jsonify({"success": True}), 200
-
-
-@app.route('/api/admin/pdf/preview/', methods=['POST'])
-@token_required
-def preview_pdf(current_user):
-    if 'file' not in request.files: return jsonify({"message": "No file uploaded"}), 400
-    file = request.files['file']
-    HEADER_CUTOFF, FOOTER_CUTOFF = 50, 50
-    full_text = []
-    try:
-        with pdfplumber.open(file) as pdf:
-            for i, page in enumerate(pdf.pages):
-                width, height = page.width, page.height
-                if height > (HEADER_CUTOFF + FOOTER_CUTOFF):
-                    bbox = (0, HEADER_CUTOFF, width, height - FOOTER_CUTOFF)
-                    text = page.crop(bbox).extract_text() or ""
-                else:
-                    text = page.extract_text() or ""
-                full_text.append(f"\n--- Page {i + 1} ---\n{text}")
-        return jsonify({"filename": file.filename, "preview_text": "\n".join(full_text)}), 200
-    except Exception as e:
-        return jsonify({"message": "Error reading PDF.", "error": str(e)}), 500
-
-
-@app.route('/api/admin/pdf/confirm/', methods=['POST'])
-@token_required
-def confirm_pdf_ingestion(current_user):
-    data = request.get_json()
-    filename = data.get('filename', 'Unknown.pdf')
-    final_text = data.get('final_text')
-
-    if not final_text:
-        return jsonify({"message": "No text provided."}), 400
-
-    conn = get_db_connection()
-    cur = conn.cursor()
-
-    stats = {"inserted": 0, "updated": 0, "skipped": 0}
-
-    try:
-        # Save the master document record
-        cur.execute("INSERT INTO uploaded_documents (file_name, raw_pdf_data) VALUES (%s, %s) RETURNING document_id;",
-                    (filename, final_text.encode('utf-8')))
-        doc_id = cur.fetchone()[0]
-        log_event(conn, 'uploaded_documents', doc_id, 'UPLOAD_PDF', None, {"file": filename}, current_user)
-
-        chunks = chunk_text(final_text)
-
-        for i, chunk in enumerate(chunks):
-            # Versioning & Conflict Detection Logic
-            chapter_name = filename
-            section_label = f"Part {i + 1}"
-
-            cur.execute("""
-                SELECT law_section_id, description, version_number 
-                FROM cyber_laws 
-                WHERE chapter = %s AND section = %s AND is_active = TRUE;
-            """, (chapter_name, section_label))
-
-            existing_record = cur.fetchone()
-
-            if existing_record:
-                old_id, old_desc, old_version = existing_record
-
-                # Check for exact duplicate
-                if old_desc.strip() == chunk.strip():
-                    stats["skipped"] += 1
-                    continue  # Skip this chunk as it already exists exactly as is
-
-                # If content is different, perform Versioning (Phase 1, Item 15)
-                cur.execute("UPDATE cyber_laws SET is_active = FALSE WHERE law_section_id = %s;", (old_id,))
-                new_version = old_version + 1
-                stats["updated"] += 1
-            else:
-                new_version = 1
-                stats["inserted"] += 1
-
-            # Insert new version or new record
-            sec_name = f"{filename} - Chunk {i + 1}"
-            cur.execute("""
-                INSERT INTO cyber_laws (chapter, section, section_name, description, punishment, document_id, version_number, is_active) 
-                VALUES (%s, %s, %s, %s, %s, %s, %s, TRUE) RETURNING law_section_id;
-            """, (chapter_name, section_label, sec_name, chunk, "N/A", doc_id, new_version))
-
-            law_id = cur.fetchone()[0]
-            log_event(conn, 'cyber_laws', law_id, 'BULK_INGEST', None, {"source": filename, "chunk": i + 1},
-                      current_user)
-
-            # Generate AI Embedding (Fixed numpy to list conversion)
-            emb = create_embedding_vector(filename, sec_name, chunk)
-            cur.execute("INSERT INTO law_embeddings (law_section_id, section_text, embedding) VALUES (%s, %s, %s);",
-                        (law_id, chunk, emb.tolist()))
-
-        conn.commit()
-        return jsonify({
-            "message": "Ingestion Complete.",
-            "stats": stats
-        }), 201
-
-    except Exception as e:
-        conn.rollback()
-        print(f"Error trace: {e}")
-        return jsonify({"error": str(e)}), 500
-    finally:
-        conn.close()
-
-
-# --- NEW ROUTE FOR CHATBOT PDF UPLOADS ---
-@app.route('/api/chat/upload_session', methods=['POST'])
-def upload_chat_pdf():
-    # Check if a file was sent in the request
-    if 'file' not in request.files:
-        return jsonify({"message": "No file uploaded"}), 400
-
-    file = request.files['file']
-    # Create a unique ID for this user's specific session
-    session_id = str(uuid.uuid4())
-
-    try:
-        # Extract text from the PDF using pdfplumber
-        with pdfplumber.open(file) as pdf:
-            text = "".join(page.extract_text() or "" for page in pdf.pages)
-
-        if not text.strip():
-            return jsonify({"message": "PDF appears to be empty or unscannable."}), 400
-
-        # Store in the global session_pdf_store (Temporary memory)
-        session_pdf_store[session_id] = {
-            "filename": file.filename,
-            "content": text
-        }
-
-        # Return the session_id so the frontend can use it in queries
-        return jsonify({
-            "message": "File uploaded successfully!",
-            "session_id": session_id,
-            "filename": file.filename
-        }), 200
-    except Exception as e:
-        return jsonify({"message": "Error processing PDF", "error": str(e)}), 500
 
 
 @app.route('/api/query', methods=['POST'])
 def chatbot_query():
     data = request.get_json()
     user_query = data.get('query', '').strip()
-    # NEW: Get language and mode from request (Saketh's Feature)
     language = data.get('language', 'en')
     mode = data.get('mode', 'normal')
+    session_pdf_id = data.get('session_pdf_id')  # Get session PDF ID if provided
 
     if not user_query:
         return jsonify({"message": "Query required"}), 400
 
-    # --- NEW: GREETING & IDENTITY PRE-PROCESSING ---
+    # --- Greeting Logic ---
     greetings = ['hi', 'hello', 'hey', 'good morning', 'who are you', 'what are you', 'നമസ്കാരം']
-    is_greeting = any(word in user_query.lower() for word in greetings)
-
-    if is_greeting:
+    if any(word in user_query.lower() for word in greetings):
         try:
-            # UPDATED: Construct the final prompt by combining base prompt and senior mode instruction
             base_prompt = MALAYALAM_SYSTEM_PROMPT if language == 'ml' else SYSTEM_PROMPT
             final_prompt = (SENIOR_CITIZEN_INSTRUCTION + base_prompt) if mode == 'senior' else base_prompt
+            full_prompt = f"{final_prompt}\n\nUSER QUERY: {user_query}\n\nINSTRUCTION: The user is greeting you. Respond warmly as Cy-Bot."
 
-            full_prompt = f"{final_prompt}\n\nUSER QUERY: {user_query}\n\nINSTRUCTION: The user is greeting you or asking who you are. Respond warmly, introduce yourself as Cy-Bot, and invite them to ask about Kerala cyber laws. Use slightly different wording each time."
-
-            ai_res = requests.post('http://localhost:11434/api/generate',
-                                   json={"model": "llama3.2", "prompt": full_prompt, "stream": False}, timeout=60)
-
-            res_data = ai_res.json()
-            if 'response' in res_data:
-                return jsonify({"response": res_data['response'], "relevant_sections": []}), 200
-            else:
-                fallback_greeting = "നമസ്കാരം! ഞാൻ സൈ-ബോട്ട്, കേരളത്തിലെ സൈബർ നിയമങ്ങളുടെ നിങ്ങളുടെ ഗൈഡ്. എങ്ങനെ സഹായിക്കാം?" if language == 'ml' else "Hello! I am Cy-Bot, your guide to Kerala's Cyber Laws. How can I assist you today?"
-                return jsonify({"response": fallback_greeting, "relevant_sections": []}), 200
+            # Previous local Ollama call kept here for reference:
+            # ai_res = requests.post('http://localhost:11434/api/generate',
+            #                        json={"model": "llama3.1", "prompt": full_prompt, "stream": False, "options": {
+            #                            "num_predict": 400, "temperature": 0.3, "top_p": 0.9, "num_ctx": 4096
+            #                        }}, timeout=300)
+            groq_response = call_groq(full_prompt, temperature=0.3, max_tokens=400)
+            return jsonify({"response": groq_response or "Hello!", "relevant_sections": []}), 200
         except Exception as e:
-            print(f"Ollama Greeting Error: {e}")
-            return jsonify({"response": "Greetings! I am Cy-Bot. How can I assist you with Kerala's cyber laws today?",
-                            "relevant_sections": []}), 200
+            print(f"Greeting Error: {e}")
+            fallback = "നമസ്കാരം!" if language == 'ml' else "Hello! I am Cy-Bot. How can I assist you today?"
+            return jsonify({"response": fallback, "relevant_sections": []}), 200
 
     conn = get_db_connection()
     if conn is None:
-        return jsonify({"message": "Database connection failed. Please check your .env configuration."}), 500
-
+        return jsonify({"message": "Database error"}), 500
     cur = conn.cursor()
 
     try:
-        query_embedding = create_embedding_vector("", user_query, "")
+        query_vector = create_embedding_vector(user_query)
+        fts_keywords = " | ".join(user_query.split())
 
-        # Step A: Fetch 10 Candidates
-        cur.execute("""SELECT c.chapter, c.section, le.section_text, le.embedding <-> %s AS score 
-                       FROM law_embeddings le 
-                       JOIN cyber_laws c ON le.law_section_id = c.law_section_id 
-                       WHERE (le.embedding <-> %s) < 0.80
-                       ORDER BY score ASC LIMIT 10;""", (query_embedding, query_embedding))
+        # --- UPDATED SQL: Searches Meta AND Text ---
+        global_rrf_sql = """
+        WITH all_content AS (
+            SELECT 'Law' as type, section || ': ' || section_name as meta, description as text, law_section_id::text as doc_id
+            FROM cyber_laws WHERE is_active = TRUE
+            UNION ALL
+            SELECT 'Guidance', crime_type, punishment || ' ' || array_to_string(applicable_laws, ', '), crime_id::text 
+            FROM legal_guidance WHERE is_active = TRUE
+            UNION ALL
+            SELECT 'Procedure', crime_type, procedure, report_id::text 
+            FROM reporting_procedures
+            UNION ALL
+            SELECT 'Scam', scam_name, modus_operandi || ' ' || police_advice, scam_id::text 
+            FROM scam_advisories
+            UNION ALL
+            SELECT 'Cell', station_name, district || ' PH: ' || phone_number, station_id::text 
+            FROM cybercells
+            UNION ALL
+            -- This maps 'query' to 'meta' so we can search the user's question text
+            SELECT 'History', query, category || ' - ' || law_section, query_id::text 
+            FROM user_queries
+        ),
+        keyword_search AS (
+          SELECT doc_id, ROW_NUMBER() OVER (
+            -- FIX: Search matches in BOTH Meta (Title) AND Text (Description)
+            ORDER BY ts_rank_cd(to_tsvector('english', meta || ' ' || text), websearch_to_tsquery('english', %s)) DESC
+          ) as k_rank
+          FROM all_content
+            -- FIX: Filter logic also checks BOTH columns
+            WHERE to_tsvector('english', meta || ' ' || text) @@ websearch_to_tsquery('english', %s)
+        ),
+        vector_search AS (
+            SELECT law_section_id::text as doc_id, ROW_NUMBER() OVER (ORDER BY embedding <-> %s::vector ASC) as v_rank
+            FROM law_embeddings
+            WHERE (embedding <-> %s::vector) < 1.5
+        )
+        SELECT 
+            ac.type, ac.meta, ac.text,
+            (COALESCE(1.0 / (60 + k_rank), 0) + COALESCE(1.0 / (60 + v_rank), 0)) as rrf_score
+        FROM all_content ac
+        LEFT JOIN keyword_search ks ON ac.doc_id = ks.doc_id
+        LEFT JOIN vector_search vs ON ac.doc_id = vs.doc_id
+        WHERE k_rank IS NOT NULL OR v_rank IS NOT NULL
+        ORDER BY rrf_score DESC LIMIT 5;
+        """
 
-        initial_results = []
-        for r in cur.fetchall():
-            initial_results.append({
-                "text": r[2],
-                "meta": f"{r[0]} - {r[1]}",
-                "score": r[3]
-            })
+        cur.execute(global_rrf_sql, (fts_keywords, fts_keywords, query_vector, query_vector))
+        raw_results = cur.fetchall()
 
-        print(f"DEBUG: Found {len(initial_results)} initial results from DB with threshold 0.80")
+        combined_results = []
+        for r in raw_results:
+            combined_results.append({"type": r[0], "meta": r[1], "text": r[2], "rrf_score": float(r[3])})
 
-        # Step B: Re-Rank with Cross-Encoder
-        if reranker and initial_results:
-            pairs = [[user_query, res['text']] for res in initial_results]
+        if reranker and combined_results:
+            pairs = [[user_query, res['text']] for res in combined_results]
             scores = reranker.predict(pairs)
-            for i, res in enumerate(initial_results):
-                res['rerank_score'] = scores[i]
-            top_results = sorted(initial_results, key=lambda x: x['rerank_score'], reverse=True)[:3]
+            for i, res in enumerate(combined_results): res['rerank_score'] = float(scores[i])
+            top_results = sorted(combined_results, key=lambda x: x['rerank_score'], reverse=True)[:3]
         else:
-            top_results = initial_results[:3]
+            top_results = combined_results[:3]
 
-        # Step C: Build Context
+        # Build context from database results
         combined_context = ""
         sources = []
         for res in top_results:
-            combined_context += f"SOURCE: {res['meta']}\nCONTENT: {res['text']}\n\n"
-            sources.append({"source": res['meta'], "relevance": "High", "context": res['text']})
+            label = f"{res['type']}: {res['meta']}"
+            combined_context += f"SOURCE: {label}\nCONTENT: {res['text']}\n\n"
+            sources.append({"source": label, "relevance": "High", "context": res['text'][:200] + "..."})
 
-        # Step D: Generate Answer
+        # --- NEW: Add session PDF content if provided ---
+        if session_pdf_id and session_pdf_id in session_pdf_store:
+            pdf_data = session_pdf_store[session_pdf_id]
+            # Add PDF content as additional context
+            combined_context += f"UPLOADED DOCUMENT ({pdf_data['filename']}):\n{pdf_data['text'][:2000]}\n\n"
+            # Add to sources list
+            sources.insert(0, {
+                "source": f"Uploaded Document: {pdf_data['filename']}",
+                "relevance": "High",
+                "context": pdf_data['text'][:200] + "..."
+            })
+
         if not combined_context:
-            fallback_response = "<p>കേരളത്തിലെ സൈബർ നിയമങ്ങളിൽ ഈ ചോദ്യത്തിന് സ്ഥിരീകരിച്ച വിവരങ്ങൾ ഞാൻ കണ്ടെത്താനായില്ല. ദയവായി വീണ്ടും രൂപപ്പെടുത്തുക അല്ലെങ്കിൽ ഒരു നിയമ വിദഗ്ധനെ കാണുക.</p>" if language == 'ml' else "<p>I could not find verified information for this query in Kerala’s cyber laws. Please try rephrasing or consulting a legal professional.</p>"
-            return jsonify({"response": fallback_response, "relevant_sections": []})
+            fallback = "<p>വിവരങ്ങൾ ലഭ്യമല്ല.</p>" if language == 'ml' else "<p>I could not find verified information in the database.</p>"
+            return jsonify({"response": fallback, "relevant_sections": []})
 
-        # UPDATED: Construct the final prompt by combining base prompt and senior mode instruction
         base_prompt = MALAYALAM_SYSTEM_PROMPT if language == 'ml' else SYSTEM_PROMPT
         final_prompt = (SENIOR_CITIZEN_INSTRUCTION + base_prompt) if mode == 'senior' else base_prompt
 
-        # Inject the V1 Personality and Context
         full_prompt = f"{final_prompt}\n\nCONTEXT:\n{combined_context}\n\nUSER QUERY: {user_query}"
 
-        ai_res = requests.post('http://localhost:11434/api/generate',
-                               json={"model": "llama3.2", "prompt": full_prompt, "stream": False, "options": {
-                                   "num_predict": 100,  # Stops the bot after ~100-150 words (Saves time)
-                                   "temperature": 0.5,  # Balanced: precise but still human-like
-                                   "top_p": 0.9,
-                                   "num_ctx": 2048  # Smaller context window for faster processing
+        # --- GROQ REQUEST WITH OLLAMA REFERENCE KEPT COMMENTED ---
+        try:
+            print(f"Sending request to Groq with prompt length: {len(full_prompt)}")
+            # Previous local Ollama call kept here for reference:
+            # ai_res = requests.post('http://localhost:11434/api/generate',
+            #                        json={"model": "llama3.1", "prompt": full_prompt, "stream": False, "options": {
+            #                            "num_predict": 1500, "temperature": 0.3, "top_p": 0.9, "num_ctx": 4096
+            #                        }}, timeout=120)
+            groq_response = call_groq(full_prompt, temperature=0.3, max_tokens=1500)
+            return jsonify({"response": groq_response, "relevant_sections": sources}), 200
 
-                               }}, timeout=60)
-
-        data = ai_res.json()
-        if 'response' in data:
-            return jsonify({"response": data['response'], "relevant_sections": sources}), 200
-        else:
-            return jsonify({"message": "Ollama did not return a valid response."}), 500
+        except requests.exceptions.Timeout as e:
+            error_msg = f"Groq request timed out: {str(e)}"
+            print(error_msg)
+            return jsonify({"message": "Groq request timed out", "error": error_msg}), 503
+        except requests.exceptions.HTTPError as e:
+            error_msg = f"Groq HTTP error: {str(e)}"
+            print(error_msg)
+            return jsonify({"message": "Groq service error", "error": error_msg}), 503
+        except Exception as e:
+            error_msg = f"Unexpected error with Groq: {str(e)}"
+            print(error_msg)
+            return jsonify({"message": "Groq error", "error": error_msg}), 500
 
     except Exception as e:
-        print(f"Detailed Search Error: {e}")
+        print(f"Search Error: {e}")
         return jsonify({"message": "Search error", "error": str(e)}), 500
     finally:
         conn.close()
 
 
-# --- FRONTEND ROUTES ---
+@app.route('/api/chat/upload_session', methods=['POST'])
+def upload_chat_pdf():
+    """
+    Handle PDF uploads for chat sessions.
+    Stores the PDF content temporarily with a session ID.
+    """
+    if 'file' not in request.files:
+        return jsonify({"message": "No file provided"}), 400
+
+    file = request.files['file']
+    if file.filename == '':
+        return jsonify({"message": "No file selected"}), 400
+
+    if not file.filename.lower().endswith('.pdf'):
+        return jsonify({"message": "Only PDF files are allowed"}), 400
+
+    try:
+        # Extract text from PDF
+        full_text = []
+        with pdfplumber.open(file) as pdf:
+            for page in pdf.pages:
+                text = page.extract_text()
+                if text:
+                    full_text.append(text)
+
+        if not full_text:
+            return jsonify({"message": "Could not extract text from PDF"}), 400
+
+        # Generate a unique session ID
+        session_id = str(uuid.uuid4())
+
+        # Store in global session store with timestamp
+        session_pdf_store[session_id] = {
+            'filename': file.filename,
+            'text': '\n'.join(full_text),
+            'timestamp': datetime.datetime.now()
+        }
+
+        # Clean up old sessions (older than 1 hour)
+        current_time = datetime.datetime.now()
+        expired_sessions = [
+            sid for sid, data in session_pdf_store.items()
+            if (current_time - data['timestamp']).seconds > 3600
+        ]
+        for sid in expired_sessions:
+            del session_pdf_store[sid]
+
+        return jsonify({
+            "session_id": session_id,
+            "message": "PDF uploaded successfully"
+        }), 200
+
+    except Exception as e:
+        print(f"Error processing PDF: {e}")
+        return jsonify({"message": "Error processing PDF"}), 500
+
+
+@app.route('/api/chat/cleanup_sessions', methods=['POST'])
+def cleanup_pdf_sessions():
+    """Clean up expired PDF sessions (older than 1 hour)"""
+    try:
+        current_time = datetime.datetime.now()
+        expired_sessions = [
+            sid for sid, data in session_pdf_store.items()
+            if (current_time - data['timestamp']).seconds > 3600
+        ]
+        for sid in expired_sessions:
+            del session_pdf_store[sid]
+        return jsonify({"message": f"Cleaned up {len(expired_sessions)} expired sessions"}), 200
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+# --- ADMIN ROUTES (Using Your Corrected Logic) ---
 @app.route('/')
-def index():
-    return render_template('chat.html')
+def index(): return render_template('chat.html')
 
 
 @app.route('/chat')
-def view_chat():
-    return render_template('chat.html')
+def view_chat(): return render_template('chat.html')
 
 
 @app.route('/admin')
 def view_admin():
-    # Server-Side Security Check
-    if not session.get('admin_logged_in'):
-        return redirect('/login')
+    if not session.get('admin_logged_in'): return redirect('/login')
     return render_template('admin.html')
 
 
 @app.route('/login')
-def view_login():
-    return render_template('login.html')
+def view_login(): return render_template('login.html')
 
 
-# --- UNIVERSAL CRUD ---
+# --- FUNCTION ---
+@app.route('/api/admin/pdf/preview', methods=['POST'])
+@token_required
+def preview_pdf(current_user):
+    if 'file' not in request.files: return jsonify({"message": "No file"}), 400
+    file = request.files['file']
+
+    # 1. Extract Raw Text
+    full_text = ""
+    with pdfplumber.open(file) as pdf:
+        for page in pdf.pages:
+            full_text += page.extract_text() or ""
+
+    # 2. AI Intelligence Step (Extract Structure)
+    extracted_data = extract_legal_data_with_llm(full_text)
+
+    if not extracted_data or not extracted_data.get('section'):
+        # Fallback if AI fails to find structure
+        return jsonify({
+            "status": "error",
+            "message": "Could not identify a Section Number in this PDF. Please ensure the PDF is a legal document."
+        }), 200
+
+    target_section = extracted_data['section']
+
+    # 3. Check Database for Existing Law
+    conn = get_db_connection()
+    cur = conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
+
+    # We look for the exact section string (e.g., "Section 66")
+    cur.execute("SELECT * FROM cyber_laws WHERE section = %s AND is_active = TRUE", (target_section,))
+    existing_law = cur.fetchone()
+    conn.close()
+
+    # 4. Return Comparison Data
+    if existing_law:
+        return jsonify({
+            "status": "update",
+            "section": target_section,
+            "new_data": extracted_data,
+            "old_data": dict(existing_law),
+            "raw_text": full_text
+        }), 200
+    else:
+        return jsonify({
+            "status": "new",
+            "section": target_section,
+            "new_data": extracted_data,
+            "raw_text": full_text
+        }), 200
+
+
+@app.route('/api/admin/pdf/confirm/', methods=['POST'])
+@token_required
+def confirm_pdf_ingestion(current_user):
+    data = request.get_json()
+    filename = data.get('filename')
+    final_text = data.get('final_text')
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("INSERT INTO uploaded_documents (file_name, raw_pdf_data) VALUES (%s, %s) RETURNING document_id;",
+                    (filename, final_text))
+        doc_id = cur.fetchone()[0]
+        chunks = chunk_text(final_text)
+        for i, chunk in enumerate(chunks):
+            emb = create_embedding_vector(chunk)
+            cur.execute("""INSERT INTO cyber_laws (chapter, section, section_name, description, version_number, is_active, document_id) 
+                           VALUES (%s, %s, %s, %s, 1, TRUE, %s) RETURNING law_section_id""",
+                        (filename, f"Part {i + 1}", f"{filename} Chunk {i}", chunk, doc_id))
+            law_id = cur.fetchone()[0]
+            cur.execute("INSERT INTO law_embeddings (law_section_id, section_text, embedding) VALUES (%s, %s, %s)",
+                        (law_id, chunk, emb))
+        conn.commit()
+        return jsonify({"message": "Ingested"}), 201
+    except Exception as e:
+        conn.rollback()
+        return jsonify({"error": str(e)}), 500
+    finally:
+        conn.close()
+
+
+# --- NEW ROUTE: SMART UPDATE (Saves Edited Comparison Data) ---
+@app.route('/api/admin/smart_update', methods=['POST'])
+@token_required
+def smart_update_law(current_user):
+    data = request.get_json()
+    new_data = data.get('new_data')
+    raw_text = data.get('raw_text')
+
+    if not new_data or not new_data.get('section'):
+        return jsonify({"message": "Invalid data provided"}), 400
+
+    conn = get_db_connection()
+    cur = conn.cursor()
+
+    try:
+        # 1. Archive Old Version (if exists)
+        # We check if a law with this section already exists
+        cur.execute("SELECT law_section_id, version_number FROM cyber_laws WHERE section = %s AND is_active = TRUE",
+                    (new_data['section'],))
+        existing = cur.fetchone()
+
+        new_version = 1
+        if existing:
+            old_id, old_ver = existing
+            # Set the old version to inactive (Archive it)
+            cur.execute("UPDATE cyber_laws SET is_active = FALSE WHERE law_section_id = %s", (old_id,))
+            new_version = old_ver + 1
+
+        # 2. Insert Document Source
+        # We save the raw text as a 'document' record first
+        cur.execute("INSERT INTO uploaded_documents (file_name, raw_pdf_data) VALUES (%s, %s) RETURNING document_id",
+                    (f"Update_{new_data['section']}_v{new_version}", raw_text))
+        doc_id = cur.fetchone()[0]
+
+        # 3. Insert NEW Law Record
+        # This inserts the text YOU edited in the popup window
+        cur.execute("""
+            INSERT INTO cyber_laws 
+            (section, section_name, chapter, description, punishment, version_number, is_active, document_id)
+            VALUES (%s, %s, %s, %s, %s, %s, TRUE, %s)
+            RETURNING law_section_id
+        """, (
+            new_data['section'],
+            new_data.get('section_name', ''),
+            new_data.get('chapter', 'General'),  # Saves the Chapter field
+            new_data.get('description', ''),
+            new_data.get('punishment', 'Not Specified'),
+            new_version,
+            doc_id
+        ))
+        new_law_id = cur.fetchone()[0]
+
+
+        # 4. Generate & Save Embedding (Now includes Section ID and Title!)
+        # We combine ALL important fields so the AI can find it by number, title, or content.
+        search_text = f"{new_data['section']} - {new_data.get('section_name', '')}. {new_data.get('description', '')} Punishment: {new_data.get('punishment', '')}"
+
+        emb = create_embedding_vector(search_text)
+
+        cur.execute("INSERT INTO law_embeddings (law_section_id, section_text, embedding) VALUES (%s, %s, %s)",
+                    (new_law_id, search_text, emb))
+
+        conn.commit()
+        return jsonify({"message": "Database Successfully Updated!", "version": new_version}), 200
+
+    except Exception as e:
+        conn.rollback()
+        print(f"Smart Update Error: {e}")
+        return jsonify({"message": "Database Update Failed", "error": str(e)}), 500
+    finally:
+        conn.close()
+
+
+
+# --- UNIVERSAL CRUD (YOUR FIXED VERSION FOR ARRAYS/DECIMALS) ---
 TABLE_CONFIG = {
     'cyber_laws': 'law_section_id',
     'scam_advisories': 'scam_id',
     'cybercells': 'station_id',
-    'legal_guidance': 'crime_id',  # FIXED: Changed from guidance_id to crime_id
+    'legal_guidance': 'crime_id',
     'reporting_procedures': 'report_id',
     'user_queries': 'query_id',
     'audit_logs': 'log_id'
@@ -680,83 +772,50 @@ TABLE_CONFIG = {
 @token_required
 def universal_crud(current_user, table_name):
     if table_name not in TABLE_CONFIG: return jsonify({"message": "Invalid table"}), 400
-
-    if table_name == 'audit_logs' and request.method != 'GET':
-        return jsonify({"message": "Logs are Immutable"}), 405
-    if table_name == 'audit_logs' and request.headers.get('X-Vault-Key') != VAULT_KEY:
-        return jsonify({"message": "Unauthorized Vault Key"}), 403
-
     pk = TABLE_CONFIG[table_name]
     conn = get_db_connection()
     cur = conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
 
-    # --- GET (READ) ---
     if request.method == 'GET':
         try:
-            cur.execute(f"SELECT * FROM {table_name} WHERE is_active = TRUE ORDER BY {pk} DESC LIMIT 100")
-        except psycopg2.Error:
+            cur.execute(f"SELECT * FROM {table_name} WHERE is_active = TRUE ORDER BY {pk} DESC LIMIT 500")
+        except:
             conn.rollback()
-            cur.execute(f"SELECT * FROM {table_name} ORDER BY {pk} DESC LIMIT 100")
+            cur.execute(f"SELECT * FROM {table_name} ORDER BY {pk} DESC LIMIT 500")
 
-        rows = []
-        for r in cur.fetchall():
-            row_dict = dict(r)
-            for k, v in row_dict.items():
-                if isinstance(v, Decimal):
-                    row_dict[k] = float(v)
-                elif isinstance(v, (datetime.date, datetime.datetime)):
-                    row_dict[k] = v.isoformat()
-                # Display Lists as "Text" in the frontend
-                elif isinstance(v, list):
-                    row_dict[k] = ", ".join(str(x) for x in v)
-            rows.append(row_dict)
+        rows = [dict(r) for r in cur.fetchall()]
+        # Convert Arrays to Strings for HTML Display
+        for r in rows:
+            for k, v in r.items():
+                if isinstance(v, list): r[k] = ", ".join(str(x) for x in v)
         return jsonify(rows)
 
-    # --- POST (CREATE) ---
     if request.method == 'POST':
         data = request.get_json()
 
-        # ======================================================
-        # 🛠️ FIX: CONVERT TEXT BACK TO ARRAY FOR DATABASE
-        # This fixes the "malformed array literal" error
-        # ======================================================
-        if table_name == 'legal_guidance' and 'applicable_laws' in data:
-            raw_val = data['applicable_laws']
-            # If the user sent a string "Sec A, Sec B", turn it into ["Sec A", "Sec B"]
-            if isinstance(raw_val, str):
-                data['applicable_laws'] = [x.strip() for x in raw_val.split(',') if x.strip()]
+        # ARRAY FIX FOR POST: Convert "A, B" string back to ["A", "B"] list
+        if table_name in ['legal_guidance', 'cybercells']:
+            for field in ['applicable_laws', 'services']:
+                if field in data and isinstance(data[field], str):
+                    data[field] = [x.strip() for x in data[field].split(',') if x.strip()]
 
-        # Also check Cyber Cells if you use arrays there (e.g. services)
-        if table_name == 'cybercells' and 'services' in data:
-            if isinstance(data['services'], str):
-                data['services'] = [x.strip() for x in data['services'].split(',') if x.strip()]
-        # ======================================================
-
-        # Conflict Detection Logic
-        lookup_map = {
-            'scam_advisories': 'scam_name',
-            'cybercells': 'station_name',
-            'reporting_procedures': 'crime_type',
-            'cyber_laws': 'section',
-            'legal_guidance': 'crime_type'
-        }
+        # VERSIONING LOGIC
+        lookup_map = {'scam_advisories': 'scam_name', 'cybercells': 'station_name',
+                      'reporting_procedures': 'crime_type', 'cyber_laws': 'section', 'legal_guidance': 'crime_type'}
         lookup_col = lookup_map.get(table_name)
-
         if lookup_col and lookup_col in data:
             try:
                 cur.execute(
                     f"SELECT {pk}, version_number FROM {table_name} WHERE {lookup_col} = %s AND is_active = TRUE",
                     (data[lookup_col],))
                 existing = cur.fetchone()
-
                 if existing:
-                    old_id, old_version = existing
-                    cur.execute(f"UPDATE {table_name} SET is_active = FALSE WHERE {pk} = %s", (old_id,))
-                    data['version_number'] = (old_version or 1) + 1
+                    cur.execute(f"UPDATE {table_name} SET is_active = FALSE WHERE {pk} = %s", (existing[0],))
+                    data['version_number'] = existing[1] + 1
                 else:
                     data['version_number'] = 1
                 data['is_active'] = True
-            except psycopg2.Error:
+            except:
                 conn.rollback()
 
         cols = [k for k in data.keys() if k != pk]
@@ -772,122 +831,49 @@ def universal_crud(current_user, table_name):
 @app.route('/api/admin/universal/<table_name>/<int:record_id>', methods=['PUT', 'DELETE'])
 @token_required
 def universal_item_ops(current_user, table_name, record_id):
-    if table_name == 'audit_logs': return jsonify({"message": "Immutable"}), 405
-
     pk = TABLE_CONFIG.get(table_name)
     conn = get_db_connection()
     cur = conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
     cur.execute(f"SELECT * FROM {table_name} WHERE {pk}=%s", (record_id,))
     old = cur.fetchone()
-    if not old: return jsonify({"msg": "Not found"}), 404
-
-    if request.method == 'DELETE':
-        try:
-            if table_name == 'cyber_laws':
-                cur.execute("DELETE FROM law_embeddings WHERE law_section_id=%s", (record_id,))
-
-            # Try Soft Delete (Archive)
-            try:
-                cur.execute(f"UPDATE {table_name} SET is_active = FALSE WHERE {pk}=%s", (record_id,))
-            except psycopg2.Error:
-                conn.rollback()
-                cur.execute(f"DELETE FROM {table_name} WHERE {pk}=%s", (record_id,))
-
-            log_event(conn, table_name, record_id, 'DELETE', dict(old), None, current_user)
-            conn.commit()
-            return jsonify({"msg": "Deleted/Archived successfully"})
-        except Exception as e:
-            conn.rollback()
-            return jsonify({"msg": "Delete failed", "error": str(e)}), 500
 
     if request.method == 'PUT':
         data = request.get_json()
-
-        # ======================================================
-        # 🛠️ FIX FOR EDITING: CONVERT TEXT BACK TO ARRAY
-        # This prevents crashes when updating Cyber Cells or Legal Guidance
-        # ======================================================
-        # 1. Fix Legal Guidance (applicable_laws)
-        if table_name == 'legal_guidance' and 'applicable_laws' in data:
-            if isinstance(data['applicable_laws'], str):
-                data['applicable_laws'] = [x.strip() for x in data['applicable_laws'].split(',') if x.strip()]
-
-        # 2. Fix Cyber Cells (services)
-        if table_name == 'cybercells' and 'services' in data:
-            if isinstance(data['services'], str):
-                data['services'] = [x.strip() for x in data['services'].split(',') if x.strip()]
-        # ======================================================
+        # ARRAY FIX FOR PUT
+        if table_name in ['legal_guidance', 'cybercells']:
+            for field in ['applicable_laws', 'services']:
+                if field in data and isinstance(data[field], str):
+                    data[field] = [x.strip() for x in data[field].split(',') if x.strip()]
 
         set_clause = ", ".join([f"{k}=%s" for k in data.keys() if k != pk])
+        cur.execute(f"UPDATE {table_name} SET {set_clause} WHERE {pk}=%s", list(data.values()) + [record_id])
+        log_event(conn, table_name, record_id, 'UPDATE', dict(old), data, current_user)
+        conn.commit()
+        return jsonify({"msg": "Updated"})
+
+    if request.method == 'DELETE':
         try:
-            cur.execute(f"UPDATE {table_name} SET {set_clause} WHERE {pk}=%s", list(data.values()) + [record_id])
-            log_event(conn, table_name, record_id, 'UPDATE', dict(old), data, current_user)
-            conn.commit()
-            return jsonify({"msg": "Updated"})
-        except Exception as e:
-            conn.rollback()
-            print(f"Update Error: {e}")
-            return jsonify({"msg": "Update Failed", "error": str(e)}), 500
+            cur.execute(f"UPDATE {table_name} SET is_active = FALSE WHERE {pk}=%s", (record_id,))
+        except:
+            cur.execute(f"DELETE FROM {table_name} WHERE {pk}=%s", (record_id,))
+        log_event(conn, table_name, record_id, 'DELETE', dict(old), None, current_user)
+        conn.commit()
+        return jsonify({"msg": "Deleted"})
 
 
-@app.route('/api/admin/history/<table_name>/<int:record_id>', methods=['GET'])
-@token_required
-def get_history(current_user, table_name, record_id):
-    conn = get_db_connection()
-    cur = conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
-    cur.execute("SELECT * FROM audit_logs WHERE table_name=%s AND record_id=%s ORDER BY log_id DESC",
-                (table_name, record_id))
-    return jsonify([dict(r) for r in cur.fetchall()])
-
-
-# --- NEW: VERSION HISTORY VIEWER ---
+# --- HISTORY VIEW ---
 @app.route('/api/admin/versions/<table_name>', methods=['POST'])
 @token_required
 def view_versions(current_user, table_name):
-    """
-    Retrieve all versions (Active and Archived) of a specific record
-    based on its unique name (e.g., 'Section 66F', 'Phishing Scam').
-    """
-    if table_name not in TABLE_CONFIG:
-        return jsonify({"message": "Invalid table"}), 400
-
     data = request.get_json()
-
-    # Define which column identifies the "item" for each table
-    lookup_map = {
-        'scam_advisories': 'scam_name',
-        'cybercells': 'station_name',
-        'reporting_procedures': 'crime_type',
-        'cyber_laws': 'section',
-        'legal_guidance': 'crime_type'
-    }
-
-    lookup_col = lookup_map.get(table_name)
-    search_value = data.get('identifier')  # e.g., "Section 66F"
-
-    if not lookup_col or not search_value:
-        return jsonify({"message": "Cannot version this table or missing identifier"}), 400
-
+    lookup_map = {'scam_advisories': 'scam_name', 'cybercells': 'station_name', 'reporting_procedures': 'crime_type',
+                  'cyber_laws': 'section', 'legal_guidance': 'crime_type'}
+    col = lookup_map.get(table_name)
+    val = data.get('identifier')
     conn = get_db_connection()
     cur = conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
-
-    try:
-        # Fetch ALL records (Active=True AND Active=False) matching that name
-        # Ordered by version number so you see the timeline (v1, v2, v3...)
-        query = f"SELECT * FROM {table_name} WHERE {lookup_col} = %s ORDER BY version_number DESC"
-        cur.execute(query, (search_value,))
-        versions = [dict(r) for r in cur.fetchall()]
-
-        return jsonify({
-            "table": table_name,
-            "identifier": search_value,
-            "total_versions": len(versions),
-            "history": versions
-        }), 200
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-    finally:
-        conn.close()
+    cur.execute(f"SELECT * FROM {table_name} WHERE {col} = %s ORDER BY version_number DESC", (val,))
+    return jsonify({"history": [dict(r) for r in cur.fetchall()]}), 200
 
 
 if __name__ == '__main__':

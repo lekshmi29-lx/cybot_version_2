@@ -259,6 +259,25 @@
         padding: 10px 0;
         line-height: 1.4;
     }
+
+    /* Clear Chat Button */
+    .clear-chat-btn {
+        background: transparent;
+        border: 2px solid white;
+        color: white;
+        padding: 5px 10px;
+        border-radius: 18px;
+        cursor: pointer;
+        font-size: 1.2em;
+        transition: all 0.3s;
+        display: flex;
+        align-items: center;
+        gap: 5px;
+    }
+
+    .clear-chat-btn:hover {
+        background: rgba(255, 255, 255, 0.2);
+    }
 </style>
 </head>
 <body>
@@ -281,6 +300,10 @@
                 <!-- ADDED: Senior Citizen Mode Toggle -->
                 <button class="senior-toggle-btn" id="seniorBtn" onclick="toggleSeniorMode()" title="Toggle Senior Citizen Mode">
                     <i class="fas fa-universal-access"></i> <span class="btn-text">Aa</span>
+                </button>
+                <!-- In the header-controls div, after the senior citizen mode toggle -->
+                <button class="clear-chat-btn" id="clearChatBtn" onclick="clearChat()" title="Clear Chat">
+                    <i class="fas fa-trash"></i>
                 </button>
             </div>
         </div>
@@ -344,7 +367,7 @@
             placeholder: "Ask Cy-Bot a question...",
             analyzing: "Analyzing",
             uploadSuccess: "Successfully analyzed",
-            consultLaws: "Consulting Kerala Cyber Laws..."
+            consultLaws: "Thinking......."
         },
         ml: {
             headerTitle: "സൈ-ബോട്ട് സൈബർ നിയമ സഹായി",
@@ -479,10 +502,23 @@
 
             const data = await response.json();
             const botDiv = document.getElementById(loadingId);
-            botDiv.innerHTML = data.response || "I'm having trouble connecting to the brain. Is Ollama running?";
+
+            if (response.ok) {
+                botDiv.innerHTML = data.response || "I'm having trouble generating a response.";
+            } else {
+                // Display more detailed error information
+                let errorMsg = "System Error. Please try again later.";
+                if (data.error) {
+                    errorMsg = `Error: ${data.error}`;
+                } else if (data.message) {
+                    errorMsg = `Error: ${data.message}`;
+                }
+                botDiv.innerHTML = errorMsg;
+            }
 
         } catch (error) {
-            document.getElementById(loadingId).innerHTML = "System Error. Please try again later.";
+            console.error("Request failed:", error);
+            document.getElementById(loadingId).innerHTML = "Network error. Please check your connection and try again.";
         }
     }
 
@@ -498,6 +534,24 @@
 
     function handleEnter(e) {
         if (e.key === 'Enter') sendMessage();
+    }
+
+    // --- Clear Chat Function ---
+    function clearChat() {
+        // Clear all messages except the welcome card
+        const messageBox = document.getElementById('messageBox');
+        const welcomeCard = messageBox.querySelector('.welcome-card');
+        const greetingMessage = document.getElementById('greetingMessage');
+
+        // Remove all messages except the welcome card and greeting
+        const messages = messageBox.querySelectorAll('.message');
+        messages.forEach(message => message.remove());
+
+        // Reset PDF upload if any
+        removeAttachment();
+
+        // Scroll to top
+        messageBox.scrollTop = 0;
     }
 </script>
 
